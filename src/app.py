@@ -1,0 +1,370 @@
+"""Основной модуль приложения."""
+
+import http.server
+import re
+import logging
+import json
+import os
+from urllib.parse import urlparse
+import uuid
+import io
+from PIL import Image
+
+from database import init_database, test_connection, get_connection
+
+STATIC_FILES_DIR = 'static'
+UPLOAD_DIR = 'images'
+MAX_FILE_SIZE = 5 * 1024 * 1024
+MAX_RESIZE = (1920, 1920)
+ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif']
+log_dir = 'logs'
+
+if not os.path.exists(UPLOAD_DIR):
+    os.makedirs(UPLOAD_DIR)
+
+if not os.path.exists(log_dir):
+    os.makedirs(log_dir)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='[%(asctime)s] %(levelname)s: %(message)s',
+    handlers=[
+        logging.FileHandler(os.path.join(log_dir, 'app.log')),
+        logging.StreamHandler()
+    ]
+)
+
+
+class ImageHostingHandler(http.server.BaseHTTPRequestHandler):
+    def _set_headers(self, status_code=200, content_type='text/html'):
+        self.send_response(status_code)
+        self.send_header('Content-type', content_type)
+        self.end_headers()
+
+    def _get_content_type(self, file_path):
+        if file_path.endswith('.html'):
+            return 'text/html'
+        elif file_path.endswith('.css'):
+            return 'text/css'
+        elif file_path.endswith('.js'):
+            return 'application/javascript'
+        elif file_path.endswith(('.png', '.jpg', '.jpeg', '.gif')):
+            return 'image/' + file_path.split('.')[-1]
+        else:
+            return 'application/octet-stream'
+
+    def do_GET(self):
+        parsed_path = urlparse(self.path)
+        if parsed_path.path == '/images-list':
+            self._handle_get_images_list(parsed_path)
+        else:
+            self._handle_get_not_found()
+
+    def _handle_get_images_list(self, parsed_path):
+        try:
+            page = int(parsed_path.query.split('=')[1]) if parsed_path.query else 1
+            offset = (page - 1) * 10
+
+            conn = get_connection()
+            cursor = conn.cursor()
+
+            cursor.execute("SELECT COUNT(*) FROM images")
+            total_images = cursor.fetchone()[0]
+            total_pages = (total_images + 9) // 10
+
+            cursor.execute("""
+                SELECT id, filename, original_name, size, upload_time, file_type
+                FROM images
+                ORDER BY upload_time DESC
+                LIMIT 10 OFFSET %s
+            """, (offset,))
+
+            rows = cursor.fetchall()
+            cursor.close()
+            conn.close()
+
+            response = {
+                'images': [{
+                    'id': row[0],
+                    'filename': row[1],
+                    'original_name': row[2],
+                    'size': row[3],
+                    'upload_time': row[4].isoformat(),
+                    'file_type': row[5]
+                } for row in rows],
+                'pagination': {
+                    'current_page': page,
+                    'total_pages': total_pages,
+                    'has_next': page < total_pages,
+                    'has_prev': page > 1
+                }
+            }
+
+            self._set_headers(200, 'application/json')
+            self.wfile.write(json.dumps(response).encode('utf-8'))
+            logging.info(f"Получен список изображений: {len(response['images'])} записей")
+
+        except Exception as e:
+            logging.error(f"Ошибка получения списка: {e}")
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+
+    def _handle_get_not_found(self):
+        logging.warning(f"Действие: Неожиданный GET запрос: {self.path}. Возможно, Nginx не настроен корректно или это ошибка клиента.")
+        self._set_headers(404, 'text/plain')
+        self.wfile.write(b"404 Not Found (Handled by Nginx for static files, or unexpected backend request)")
+
+    def do_POST(self):
+        parsed_path = urlparse(self.path)
+        if parsed_path.path == '/upload':
+            self._handle_post_upload(parsed_path)
+        else:
+            self._handle_post_not_found()
+
+    def _handle_post_upload(self, parsed_path):
+        logging.info("Начата загрузка файла...")
+        content_type_header = self.headers.get('Content-Type')
+        if not content_type_header or not content_type_header.startswith('multipart/form-data'):
+            logging.warning("Действие: Ошибка загрузки - некорректный Content-Type.")
+            self._send_json_response(400, {"status": "error", "message": "Ожидается multipart/form-data."})
+            return
+
+        boundary = self._extract_boundary(content_type_header)
+        if boundary is None:
+            return
+
+        raw_body = self._read_request_body()
+        if raw_body is None:
+            return
+
+        file_data, filename = self._parse_multipart(raw_body, boundary)
+        if not file_data or not filename:
+            logging.warning(f"Действие: Ошибка загрузки - файл не найден в multipart-запросе.")
+            self._send_json_response(400, {"status": "error", "message": "Файл не найден в запросе."})
+            return
+
+        if not self._validate_file(file_data, filename):
+            return
+
+        unique_filename, actual_size = self._process_image_with_pillow(file_data, filename)
+        if unique_filename is None:
+            return
+
+        self._save_file_and_metadata(unique_filename, filename, actual_size)
+
+    def _extract_boundary(self, content_type_header):
+        try:
+            boundary = content_type_header.split('boundary=')[1].encode('utf-8')
+            return boundary
+        except IndexError:
+            logging.warning("Действие: Ошибка загрузки - boundary не найден в Content-Type.")
+            self._send_json_response(400, {"status": "error", "message": "Boundary не найден."})
+            return None
+
+    def _read_request_body(self):
+        try:
+            content_length = int(self.headers['Content-Length'])
+            if content_length > MAX_FILE_SIZE * 2:
+                logging.warning(
+                    f"Действие: Ошибка загрузки - запрос превышает максимальный размер ({content_length} байт).")
+                self._send_json_response(413, {"status": "error", "message": f"Запрос слишком большой."})
+                return None
+
+            raw_body = self.rfile.read(content_length)
+            return raw_body
+        except (TypeError, ValueError):
+            logging.error("Ошибка: Некорректный Content-Length.")
+            self._send_json_response(411, {"status": "error", "message": "Некорректный Content-Length."})
+            return None
+        except Exception as e:
+            logging.error(f"Ошибка при чтении тела запроса: {e}")
+            self._send_json_response(500, {"status": "error", "message": "Ошибка при чтении запроса."})
+            return None
+
+    def _parse_multipart(self, raw_body, boundary):
+        parts = raw_body.split(b'--' + boundary)
+        for part in parts:
+            if b'Content-Disposition: form-data;' in part and b'filename=' in part:
+                try:
+                    headers_end = part.find(b'\r\n\r\n')
+                    headers_str = part[0:headers_end].decode('utf-8')
+
+                    filename_match = re.search(r'filename="([^"]+)"', headers_str)
+                    if filename_match:
+                        filename = filename_match.group(1)
+
+                    file_data = part[headers_end + 4:].strip()
+                    return file_data, filename
+                except Exception as e:
+                    logging.error(f"Ошибка при парсинге части multipart: {e}")
+                    continue
+        return None, None
+
+    def _validate_file(self, file_data, filename):
+        file_size = len(file_data)
+        file_extension = os.path.splitext(filename)[1].lower()
+
+        if file_extension not in ALLOWED_EXTENSIONS:
+            logging.warning(f"Действие: Ошибка загрузки - неподдерживаемый формат файла ({filename})")
+            self._send_json_response(400, {"status": "error",
+                                           "message": f"Неподдерживаемый формат файла. Допустимы: {', '.join(ALLOWED_EXTENSIONS)}"})
+            return False
+
+        if file_size > MAX_FILE_SIZE:
+            logging.warning(
+                f"Действие: Ошибка загрузки - файл превышает максимальный размер ({filename}, {file_size} байт)")
+            self._send_json_response(400, {"status": "error",
+                                           "message": f"Файл превышает максимальный размер {MAX_FILE_SIZE / (1024 * 1024):.0f}MB."})
+            return False
+
+        return True
+
+    def _process_image_with_pillow(self, file_data, filename):
+        file_extension = os.path.splitext(filename)[1].lower()
+        unique_filename = f"{uuid.uuid4().hex}{file_extension}"
+        target_path = os.path.join(UPLOAD_DIR, unique_filename)
+
+        try:
+            image = Image.open(io.BytesIO(file_data))
+            image.verify()
+            image = Image.open(io.BytesIO(file_data))
+
+            if image.mode in ('RGBA', 'P'):
+                image = image.convert('RGB')
+
+            if max(image.size) > max(MAX_RESIZE):
+                image.thumbnail(MAX_RESIZE, Image.Resampling.LANCZOS)
+
+            if file_extension in ['.jpg', '.jpeg']:
+                image.save(target_path, 'JPEG', quality=85, optimize=True)
+            elif file_extension == '.png':
+                image.save(target_path, 'PNG', optimize=True)
+            elif file_extension == '.gif':
+                image.save(target_path, 'GIF', optimize=True)
+
+            actual_size = os.path.getsize(target_path)
+            logging.info(f"Изображение обработано Pillow: валидация и оптимизация прошли успешно")
+            return unique_filename, actual_size
+
+        except Exception as e:
+            logging.error(f"Ошибка обработки изображения с Pillow: {e}")
+            self._send_json_response(400, {"status": "error", "message": "Неверное или поврежденное изображение."})
+            return None, None
+
+    def _save_file_and_metadata(self, unique_filename, filename, actual_size):
+        target_path = os.path.join(UPLOAD_DIR, unique_filename)
+        try:
+            try:
+                conn = get_connection()
+                if conn:
+                    cursor = conn.cursor()
+                    insert_query = """
+                    INSERT INTO images (filename, original_name, size, file_type)
+                    VALUES (%s, %s, %s, %s)
+                    """
+                    file_extension = os.path.splitext(filename)[1].lower()
+                    cursor.execute(insert_query, (unique_filename, filename, actual_size, file_extension[1:]))
+                    conn.commit()
+                    cursor.close()
+                    conn.close()
+                    logging.info(f"Метаданные сохранены в БД: {unique_filename}")
+            except Exception as e:
+                logging.error(f"Ошибка сохранения метаданных в БД: {e}")
+
+            file_url = f"/images/{unique_filename}"
+            logging.info(
+                f"Действие: Изображение '{filename}' (сохранено как '{unique_filename}') успешно загружено. Ссылка: {file_url}")
+            self._send_json_response(200, {
+                "status": "success",
+                "message": "Файл успешно загружен.",
+                "filename": unique_filename,
+                "url": file_url
+            })
+
+        except Exception as e:
+            logging.error(f"Ошибка при сохранении файла '{filename}' в '{target_path}': {e}")
+            self._send_json_response(500, {"status": "error", "message": "Произошла ошибка при сохранении файла."})
+
+    def _send_json_response(self, status_code, data):
+        self._set_headers(status_code, 'application/json')
+        self.wfile.write(json.dumps(data).encode('utf-8'))
+
+    def _handle_post_not_found(self):
+        logging.warning(f"Действие: Неизвестный POST запрос на: {self.path}")
+        self._set_headers(404, 'text/plain')
+        self.wfile.write(b"404 Not Found")
+
+    def do_DELETE(self):
+        parsed_path = urlparse(self.path)
+        match = re.match(r'/delete/(\d+)', parsed_path.path)
+        if match:
+            image_id = int(match.group(1))
+            self._handle_delete(image_id)
+        else:
+            self._handle_delete_not_found()
+
+    def _handle_delete(self, image_id):
+        try:
+            conn = get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT filename FROM images WHERE id = %s", (image_id,))
+            result = cursor.fetchone()
+            if result:
+                filename = result[0]
+                file_path = os.path.join(UPLOAD_DIR, filename)
+                cursor.execute("DELETE FROM images WHERE id = %s", (image_id,))
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                    conn.commit()
+
+                logging.info(f"Изображение {filename} удалено")
+                self._set_headers(200, 'application/json')
+                self.wfile.write(json.dumps({'status': 'success'}).encode('utf-8'))
+            else:
+                self._set_headers(404, 'application/json')
+                self.wfile.write(json.dumps({'error': 'Не найдено'}).encode('utf-8'))
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            logging.error(f"Ошибка удаления: {e}")
+            self._set_headers(500, 'application/json')
+            self.wfile.write(json.dumps({'error': str(e)}).encode('utf-8'))
+
+    def _handle_delete_not_found(self):
+        self._set_headers(404, 'application/json')
+        self.wfile.write(json.dumps({'error': 'Неверный путь'}).encode('utf-8'))
+
+
+def run_server(server_class=http.server.HTTPServer, handler_class=ImageHostingHandler, port=8000):
+    server_address = ('', port)
+    httpd = server_class(server_address, handler_class)
+    logging.info(f"Сервер запущен на порту {port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    httpd.server_close()
+    logging.info("Сервер остановлен.")
+
+def initialize_app():
+    logging.info("Инициализация приложения...")
+
+    if test_connection():
+        logging.info("Подключение к базе данных успешно")
+
+        if init_database():
+            logging.info("База данных инициализирована и готова")
+        else:
+            logging.error("Ошибка инициализации базы данных: таблица не создана")
+            return False
+    else:
+        logging.error("Не удалось подключиться к базе данных. Проверьте настройки Docker Compose.")
+        return False
+
+    return True
+
+if __name__ == '__main__':
+    if initialize_app():
+        run_server()
+    else:
+        logging.error("Не удалось инициализировать приложение. Сервер не запущен.")
